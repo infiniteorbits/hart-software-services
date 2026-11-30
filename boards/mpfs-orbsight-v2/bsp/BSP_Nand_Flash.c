@@ -57,7 +57,20 @@
  *                          /// every path, read by the NAND unit test via
  *                          /// bsp_nand_dbg_profile() (not in the header;
  *                          /// replaces the g_sdr_rd_t, g_sdr_wr_t, g_wr_t
- *                          /// and g_ecc_rd_t debugger arrays)
+ *                          /// and g_ecc_rd_t debugger arrays).
+ *                          /// Page ops work on the caller's buffer when it
+ *                          /// is 8-byte aligned (no byte-wise memcpy, ~130
+ *                          /// us per page each way); erased-page fill in
+ *                          /// 64-bit stores.
+ *                          /// BSP_NAND_PIPELINE (BSP_Config.h): multi-page
+ *                          /// NV-DDR reads and programs overlap the CPU /
+ *                          /// DMA work of one page with tR / tPROG of
+ *                          /// another (nvddr_read_pages,
+ *                          /// nvddr_program_pages; two DMA slots each).
+ *                          /// Fix: ecc_read_page / raw_read_page set
+ *                          /// nof_bytes after sync_rx_verified(), whose
+ *                          /// READ ID overwrote it (page reads after a PHY
+ *                          /// abort failed)
  * @version     1.3.0
  *
  * @copyright   RFIM Space 2025-2026
@@ -254,6 +267,9 @@ static uint32_t g_sync_rx_ok = 0u;                         /* bit t: a short arm
 static uint32_t g_dbg_ctrl = 0u;                           /* software mirror of the reg 0x0C control bits (reads return debug windows) */
 static uint32_t g_ce = 0u;                                 /* selected target, reg 0x0C[13:12]: 0 = CE1 .. 3 = CE4 (nand_select) */
 static uint32_t g_targets = 1u;                            /* bit t: target t passed the init check (CE1 always) */
+#ifdef BSP_NAND_PIPELINE
+static int      g_wr_fifo_dirty = 0;                       /* 1: a page fed for a pipelined program could not be drained from the data FIFO (nvddr_program_pages) */
+#endif
 
 /* timing instrumentation (BSP_NAND_PROFILE): g_prof_rd / g_prof_wr, see prof_begin; also readable in the debugger */
 
@@ -1204,11 +1220,12 @@ static int raw_read_page(uint32_t block, uint32_t page, uint16_t *dst, uint32_t 
     for (uint32_t i = 0; i < words; i++) buf[i] = 0xDEAD0000u | i;
     __asm volatile("fence" ::: "memory");
 
+    int arm_first = (words > 1024u);                       /* beyond the read-side FIFOs: drain while capturing */
+    /* first: sync_rx_verified() may run a short READ ID, which sets nof_bytes to its own length */
+    if (arm_first && sync_rx_verified() != 0) return -7;
     reg_wr32(NAND_CMD_NOF_BYTES, words);
     while (reg_rd32(NAND_CMD_NOF_BYTES) != words) {}
-
-    int arm_first = (words > 1024u);                       /* beyond the read-side FIFOs: drain while capturing */
-    if (arm_first) { if (sync_rx_verified() != 0) return -7; pc_s2mm_arm(STREAM2MM_BASE, NC_RD_BUF, words * 4u); }
+    if (arm_first) pc_s2mm_arm(STREAM2MM_BASE, NC_RD_BUF, words * 4u);
     cmd_reset();
     cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_TRHW,      0x00));
     cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,       0x00));
@@ -1231,36 +1248,27 @@ static int raw_read_page(uint32_t block, uint32_t page, uint16_t *dst, uint32_t 
     return (rc == 0) ? 0 : -5;
 }
 
-/* ECC page program: 4096 x 16-bit words through the hardware Hamming encoder (SDR fallback: sdr_program_page_ecc) */
-static int ecc_write_page(uint32_t block, uint32_t page, const uint16_t *src)
-{
-    nand_address_t a;
-    if (ensure_initialized() != BSP_NAND_OK) return -1;
-    if (g_sdr_fallback) return sdr_program_page_ecc(block, page, src);
-    if (calc_addr(block, page, 0, &a) != 0) return -2;
-    prof_path("NV-DDR, Hamming");
+/* ---- NV-DDR page program, in phases ----
+ * stage (CPU: widen the page into a staging slot, L2 flush), feed (MM2S of the slot into the encoder -> data FIFO in
+ * front of the PHY), command (80h, address, data burst, 10h, then WAIT_RB_N) and wait (tPROG). ecc_write_page() runs
+ * them in order for one page; nvddr_program_pages() overlaps the next pages' stage and feed with tPROG. Two staging
+ * slots of 16 KB (one 16-bit word per 32-bit beat) in the write area. */
+#define WR_SLOT_BYTES     (PAGE_DATA_WORDS * 4u)
+#define WR_SLOT_ADDR(s)   (DMA_WRITE_BUF_ADDR + ((uint64_t)(s) * WR_SLOT_BYTES))
 
+static void nvddr_wr_stage(uint32_t slot, const uint16_t *src) {
     /* Staged in the cached buffer and written back to DDR before the DMA: through the non-cached alias every 32-bit
      * store cost ~0.4 us (~1.6 ms per page on the NV-DDR board). Same pattern as the SDR page program. */
-    uint32_t *buf = (uint32_t *)DMA_WRITE_BUF_ADDR;
+    uint32_t *buf = (uint32_t *)WR_SLOT_ADDR(slot);
     for (uint32_t i = 0; i < PAGE_DATA_WORDS; i++) buf[i] = (uint32_t)src[i];
     prof_mark("widen to one word per 32-bit beat");
-
-    /* feed the encoder: 4096 x 16-bit words, one per 32-bit beat */
-    dcache_flush_range(DMA_WRITE_BUF_ADDR, PAGE_DATA_WORDS * 4u);
+    dcache_flush_range(WR_SLOT_ADDR(slot), WR_SLOT_BYTES);
     prof_mark("L2 flush of the staging buffer");
-    if (pc_mm2s(MM2STREAM_DATA_BASE, (uint64_t)DMA_WRITE_BUF_ADDR, PAGE_DATA_WORDS * 4u) != 0) return -3;
-    prof_mark("MM2S DMA into the encoder (16 KB)");
-    uint64_t t2 = cyc();
-    /* The synchronous write burst pops nof_bytes words on consecutive clocks without waiting for data
-     * (nand_ctrl_phys_layer sync_write_s0_st), so the page must be in the PHY data FIFO before the command. The MM2S
-     * reports done with up to its 1024-beat data FIFO (COREAXI4PROTOCONV_C0) still to stream; the encoder passes the
-     * words straight through and appends each block's 10 parity words within a few clocks (axis_hamming_encoder):
-     * ~1150 clocks, 12 us at 100 MHz. ECC_WR_SETTLE_CYCLES covers that with a wide margin; the former 1M-iteration
-     * delay loop took ~93 ms per page. */
-    while ((cyc() - t2) < ECC_WR_SETTLE_CYCLES) { }
-    prof_mark("encoder settle (fixed 100 us wait)");
+}
 
+/* Program command stream. with_wait: the whole page (... 10h, WAIT_RB_N); otherwise it ends after 10h, so the stream
+ * completes once the data burst has emptied the data FIFO and tPROG has started (nvddr_program_pages). */
+static int nvddr_wr_command(const nand_address_t *a, int with_wait) {
     /* data + parity + 1: the encoder delivers 4177 words per page; popping only 4176 leaves one word in the data
      * FIFO and the next page then starts with a word of the previous burst (seen on the NV-DDR board). Fresh pages
      * read with drop 0 on this PHY and on the baseline PHY (clean fabric); a page left by an earlier session needed
@@ -1273,21 +1281,115 @@ static int ecc_write_page(uint32_t block, uint32_t page, const uint16_t *src)
     cmd_reset();
     cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_TRHW,        0x00));
     cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,         0x80));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a.C1));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a.C2));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a.R1));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a.R2));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a.R3));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a->C1));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a->C2));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a->R1));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a->R2));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,    a->R3));
     cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_TADL,        0x00));
     cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_WRITE_DATA,  0x00));
     cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,         0x10));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_RB_N,        0x00));
-    if (cmd_flush() != 0) return -4;
+    if (with_wait) cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_RB_N, 0x00));
+    return cmd_flush();
+}
+
+/* ECC page program: 4096 x 16-bit words through the hardware Hamming encoder (SDR fallback: sdr_program_page_ecc) */
+static int ecc_write_page(uint32_t block, uint32_t page, const uint16_t *src)
+{
+    nand_address_t a;
+    if (ensure_initialized() != BSP_NAND_OK) return -1;
+    if (g_sdr_fallback) return sdr_program_page_ecc(block, page, src);
+    if (calc_addr(block, page, 0, &a) != 0) return -2;
+#ifdef BSP_NAND_PIPELINE
+    if (g_wr_fifo_dirty) return -9;                         /* see nvddr_program_pages() */
+#endif
+    prof_path("NV-DDR, Hamming");
+
+    nvddr_wr_stage(0u, src);
+    /* feed the encoder: 4096 x 16-bit words, one per 32-bit beat */
+    if (pc_mm2s(MM2STREAM_DATA_BASE, WR_SLOT_ADDR(0u), WR_SLOT_BYTES) != 0) return -3;
+    prof_mark("MM2S DMA into the encoder (16 KB)");
+    uint64_t t2 = cyc();
+    /* The synchronous write burst pops nof_bytes words on consecutive clocks without waiting for data
+     * (nand_ctrl_phys_layer sync_write_s0_st), so the page must be in the PHY data FIFO before the command. The MM2S
+     * reports done with up to its 1024-beat data FIFO (COREAXI4PROTOCONV_C0) still to stream; the encoder passes the
+     * words straight through and appends each block's 10 parity words within a few clocks (axis_hamming_encoder):
+     * ~1150 clocks, 12 us at 100 MHz. ECC_WR_SETTLE_CYCLES covers that with a wide margin; the former 1M-iteration
+     * delay loop took ~93 ms per page. */
+    while ((cyc() - t2) < ECC_WR_SETTLE_CYCLES) { }
+    prof_mark("encoder settle (fixed 100 us wait)");
+
+    if (nvddr_wr_command(&a, 1) != 0) return -4;
     prof_mark("command stream out (MM2S, 11 ops)");
     int w = wait_cmd_bounded();
     prof_mark("data out + tPROG (until R/B# ready)");
     if (w != 0) { phy_abort(); return -6; }                 /* command (tPROG) never completed */
     return 0;
+}
+
+/* ---- NV-DDR page read, in phases ----
+ * issue (nof_bytes, S2MM armed into a read slot, 00h address 30h WAIT_RB_N read data), wait (tR + transfer, then the
+ * S2MM drain) and unpack (slot -> 16-bit words). ecc_read_page() runs them in order for one page; nvddr_read_pages()
+ * unpacks page k while page k+1 is read into the other slot. The slots lie above the raw-read area (NC_RD_BUF, up to
+ * 17 KB from DMA_READ_BUF_ADDR), so the erased-page check cannot overwrite a page that is still to be unpacked.
+ * Cached slots, invalidated before their DMA: the Stream2MM writes through the L2 (the harts' coherence point), so the
+ * CPU then reads the DMA data without a second flush - as in the SDR page read. Reading the non-cached alias cost
+ * ~0.4 us per 32-bit word (2.4 MB/s on the NV-DDR board). */
+#define RD_SLOT_BYTES     (PAGE_DATA_WORDS * 4u)
+#define RD_SLOT_ADDR(s)   (DMA_READ_BUF_ADDR + 0x8000u + ((uint64_t)(s) * RD_SLOT_BYTES))
+_Static_assert((0x8000u + 2u * (PAGE_DATA_WORDS * 4u)) <= (DMA_SCRATCH_ADDR - DMA_READ_BUF_ADDR),
+               "the two NV-DDR read slots must fit the read area");
+
+static void nvddr_rd_flush(uint32_t slot) { dcache_flush_range(RD_SLOT_ADDR(slot), RD_SLOT_BYTES); }
+
+static int nvddr_rd_issue(uint32_t slot, const nand_address_t *a) {
+    /* first: sync_rx_verified() may run a short READ ID, which sets nof_bytes to its own length */
+    if (sync_rx_verified() != 0) return -7;                /* flash gives no synchronous data: do not arm */
+    uint32_t words = PAGE_NAND_WORDS;                       /* data + parity */
+    reg_wr32(NAND_CMD_NOF_BYTES, words);
+    while (reg_rd32(NAND_CMD_NOF_BYTES) != words) {}
+    /* decoder outputs 4096 x 16-bit words, each arrives as one 32-bit beat; armed before the command (see sync_rx_verified) */
+    pc_s2mm_arm(STREAM2MM_BASE, RD_SLOT_ADDR(slot), RD_SLOT_BYTES);
+    prof_mark("PHY setup + DMA arm");
+    cmd_reset();
+    cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_TRHW,      0x00));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,       0x00));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a->C1));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a->C2));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a->R1));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a->R2));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a->R3));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,       0x30));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_RB_N,      0x00));
+    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_READ_DATA, 0x00));
+    if (cmd_flush() != 0) return -4;
+    prof_mark("command stream out (MM2S, 10 ops)");
+    return 0;
+}
+
+static int nvddr_rd_wait(void) {
+    (void)wait_cmd_bounded();
+    prof_mark("tR + page transfer (until command done)");
+    int rc = pc_wait_done_s2mm(STREAM2MM_BASE, 20000000u);
+    if (rc != 0) phy_abort();
+    prof_mark("S2MM DMA drain to DDR");
+    __asm volatile("fence" ::: "memory");
+    return (rc == 0) ? 0 : -5;
+}
+
+static void nvddr_rd_unpack(uint32_t slot, uint16_t *dst) {
+    if (((uintptr_t)dst & 3u) == 0u) {                     /* 64-bit loads: two beats, one word in each low half */
+        const uint64_t *b64 = (const uint64_t *)RD_SLOT_ADDR(slot);
+        uint32_t *d32 = (uint32_t *)dst;
+        for (uint32_t i = 0; i < PAGE_DATA_WORDS / 2u; i++) {
+            uint64_t v = b64[i];
+            d32[i] = (uint32_t)(v & 0xFFFFu) | ((uint32_t)((v >> 32) & 0xFFFFu) << 16);
+        }
+    } else {
+        const uint32_t *b32 = (const uint32_t *)RD_SLOT_ADDR(slot);
+        for (uint32_t i = 0; i < PAGE_DATA_WORDS; i++) dst[i] = (uint16_t)(b32[i] & 0xFFFFu);
+    }
+    prof_mark("unpack beats to 16-bit words");
 }
 
 /* ECC page read: 4096 x 16-bit words from the hardware Hamming decoder (SDR fallback: sdr_read_page_ecc) */
@@ -1299,53 +1401,13 @@ static int ecc_read_page(uint32_t block, uint32_t page, uint16_t *dst)
     if (calc_addr(block, page, 0, &a) != 0) return -2;
     prof_path("NV-DDR, Hamming");
 
-    /* Cached staging buffer, invalidated before the DMA: the Stream2MM writes through the L2 (the harts' coherence
-     * point), so the CPU then reads the DMA data without a second flush - as in the SDR page read. Reading the
-     * non-cached alias cost ~0.4 us per 32-bit word (2.4 MB/s on the NV-DDR board). */
-    dcache_flush_range(DMA_READ_BUF_ADDR, PAGE_DATA_WORDS * 4u);
+    nvddr_rd_flush(0u);
     prof_mark("L2 flush (invalidate) of the DMA buffer");
-
-    uint32_t words = PAGE_NAND_WORDS;                       /* data + parity */
-    reg_wr32(NAND_CMD_NOF_BYTES, words);
-    while (reg_rd32(NAND_CMD_NOF_BYTES) != words) {}
-
-    if (sync_rx_verified() != 0) return -7;                /* flash gives no synchronous data: do not arm */
-    /* decoder outputs 4096 x 16-bit words, each arrives as one 32-bit beat; armed before the command (see sync_rx_verified) */
-    pc_s2mm_arm(STREAM2MM_BASE, (uint64_t)DMA_READ_BUF_ADDR, PAGE_DATA_WORDS * 4u);
-    prof_mark("PHY setup + DMA arm");
-    cmd_reset();
-    cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_TRHW,      0x00));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,       0x00));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a.C1));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a.C2));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a.R1));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a.R2));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_ADDRESS,  a.R3));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,       0x30));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_RB_N,      0x00));
-    cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_READ_DATA, 0x00));
-    if (cmd_flush() != 0) return -4;
-    prof_mark("command stream out (MM2S, 10 ops)");
-    (void)wait_cmd_bounded();
-    prof_mark("tR + page transfer (until command done)");
-
-    int rc = pc_wait_done_s2mm(STREAM2MM_BASE, 20000000u);
-    if (rc != 0) phy_abort();
-    prof_mark("S2MM DMA drain to DDR");
-    __asm volatile("fence" ::: "memory");
-    if (((uintptr_t)dst & 3u) == 0u) {                     /* 64-bit loads: two beats, one word in each low half */
-        const uint64_t *b64 = (const uint64_t *)DMA_READ_BUF_ADDR;
-        uint32_t *d32 = (uint32_t *)dst;
-        for (uint32_t i = 0; i < PAGE_DATA_WORDS / 2u; i++) {
-            uint64_t v = b64[i];
-            d32[i] = (uint32_t)(v & 0xFFFFu) | ((uint32_t)((v >> 32) & 0xFFFFu) << 16);
-        }
-    } else {
-        const uint32_t *b32 = (const uint32_t *)DMA_READ_BUF_ADDR;
-        for (uint32_t i = 0; i < PAGE_DATA_WORDS; i++) dst[i] = (uint16_t)(b32[i] & 0xFFFFu);
-    }
-    prof_mark("unpack beats to 16-bit words");
-    return (rc == 0) ? 0 : -5;
+    int rc = nvddr_rd_issue(0u, &a);
+    if (rc != 0) return rc;
+    rc = nvddr_rd_wait();
+    nvddr_rd_unpack(0u, dst);
+    return rc;
 }
 
 /* NV-DDR erased pages. Data and parity of an erased block are all 1s; the decoder's parity over 512 data bits of 1
@@ -1589,9 +1651,18 @@ static bsp_nand_status_t nand_target(uint32_t block, uint32_t *tblock) {
     return BSP_NAND_OK;
 }
 
-/* Both page ops record their steps in g_prof_wr / g_prof_rd (BSP_NAND_PROFILE). */
+/* An erased page as data: 0xFF in every byte (w 8-byte aligned; memset() is a byte loop here). */
+static void page_fill_ff(uint16_t *w) {
+    uint64_t *p = (uint64_t *)(void *)w;
+    for (uint32_t i = 0; i < NAND_PAGE_DATA_SIZE / 8u; i++) p[i] = ~(uint64_t)0u;
+}
+
+/* Both page ops record their steps in g_prof_wr / g_prof_rd (BSP_NAND_PROFILE). They work on the caller's buffer
+ * directly when it is 8-byte aligned and through an aligned copy otherwise: memcpy() is a byte loop here (BSP_Utils.c,
+ * config_copy), ~130 us per page. A read that fails can leave part of the page in the caller's buffer. */
 static bsp_nand_status_t nand_program_page(uint32_t block, uint32_t page, const uint8_t *src) {
     static uint16_t words16[NAND_PAGE_DATA_SIZE / 2u] __attribute__((aligned(8)));
+    const uint16_t *w = (const uint16_t *)(const void *)src;
     nand_address_t a;
     uint32_t tb;
     prof_begin(&g_prof_wr);
@@ -1599,9 +1670,12 @@ static bsp_nand_status_t nand_program_page(uint32_t block, uint32_t page, const 
     prof_mark("select target");
     if (rc == BSP_NAND_OK && calc_addr(tb, page, 0, &a) != 0) rc = BSP_NAND_ERR_OUT_OF_RANGE;
     if (rc == BSP_NAND_OK) {
-        memcpy(words16, src, NAND_PAGE_DATA_SIZE);
-        prof_mark("copy in from the caller's buffer");
-        if (ecc_write_page(tb, page, words16) != 0) rc = BSP_NAND_ERR_WRITE_FAILED;
+        if (((uintptr_t)src & 7u) != 0u) {
+            memcpy(words16, src, NAND_PAGE_DATA_SIZE);
+            prof_mark("copy in (unaligned caller buffer)");
+            w = words16;
+        }
+        if (ecc_write_page(tb, page, w) != 0) rc = BSP_NAND_ERR_WRITE_FAILED;
     }
     prof_end();
     return rc;
@@ -1609,20 +1683,23 @@ static bsp_nand_status_t nand_program_page(uint32_t block, uint32_t page, const 
 
 static bsp_nand_status_t nand_read_page(uint32_t block, uint32_t page, uint8_t *dst) {
     static uint16_t words16[NAND_PAGE_DATA_SIZE / 2u] __attribute__((aligned(8)));
+    uint16_t *w = (((uintptr_t)dst & 7u) == 0u) ? (uint16_t *)(void *)dst : words16;
     nand_address_t a;
     uint32_t tb;
     prof_begin(&g_prof_rd);
     bsp_nand_status_t rc = nand_target(block, &tb);
     prof_mark("select target");
     if (rc == BSP_NAND_OK && calc_addr(tb, page, 0, &a) != 0) rc = BSP_NAND_ERR_OUT_OF_RANGE;
-    if (rc == BSP_NAND_OK && ecc_read_page(tb, page, words16) != 0) rc = BSP_NAND_ERR_READ_FAILED;
+    if (rc == BSP_NAND_OK && ecc_read_page(tb, page, w) != 0) rc = BSP_NAND_ERR_READ_FAILED;
     if (rc == BSP_NAND_OK) {
         /* NV-DDR: the Hamming decoder does not pass an erased page through unchanged (see ecc_page_raw_erased()) */
-        if (!g_sdr_fallback && ecc_page_looks_erased(words16) && ecc_page_raw_erased(tb, page))
-            memset(words16, 0xFF, sizeof(words16));
+        if (!g_sdr_fallback && ecc_page_looks_erased(w) && ecc_page_raw_erased(tb, page))
+            page_fill_ff(w);
         prof_mark("erased-page check");
-        memcpy(dst, words16, NAND_PAGE_DATA_SIZE);
-        prof_mark("copy out to the caller's buffer");
+        if (w == words16) {
+            memcpy(dst, words16, NAND_PAGE_DATA_SIZE);
+            prof_mark("copy out (unaligned caller buffer)");
+        }
     }
     prof_end();
     return rc;
@@ -1648,6 +1725,189 @@ static bsp_nand_status_t nand_erase_block(uint32_t block) {
     return BSP_NAND_OK;
 }
 
+#ifdef BSP_NAND_PIPELINE
+/* ==================================================================== *
+ *          Multi-page pipelines (BSP_NAND_PIPELINE, NV-DDR)            *
+ * ==================================================================== *
+ * A multi-page BSP_nand_program() / BSP_nand_read() runs its whole pages here, overlapping the CPU and DMA work of one
+ * page with the NAND's busy time of another. The NAND sees the bus cycles of the page-by-page path. Used when the
+ * interface is NV-DDR, the caller's buffer is 8-byte aligned, the range holds 2+ whole pages and every target it
+ * touches is in use (reads: and answers synchronous reads); otherwise the page-by-page path runs, with its errors
+ * (BSP_NAND_ERR_NO_TARGET at the first page of a target not in use). Multi-page calls are not profiled. */
+
+_Static_assert((2u * (PAGE_DATA_WORDS * 4u)) <= (DMA_READ_BUF_ADDR - DMA_WRITE_BUF_ADDR),
+               "the two NV-DDR staging slots must fit the write area");
+
+/* block and page of the k-th page from device byte address addr (page aligned) */
+static void page_of(uint64_t addr, uint32_t k, uint32_t *block, uint32_t *page) {
+    const uint64_t g = (addr / NAND_PAGE_DATA_SIZE) + k;
+    *block = (uint32_t)(g / NAND_PAGES_PER_BLOCK);
+    *page  = (uint32_t)(g % NAND_PAGES_PER_BLOCK);
+}
+
+/* the pipeline may run n whole pages from addr with the caller's buffer buf (reads: targets also checked for data) */
+static int pipeline_ok(uint64_t addr, uint32_t n, const void *buf, int reads) {
+    if (g_sdr_fallback || (n < 2u) || (((uintptr_t)buf & 7u) != 0u)) return 0;
+    const uint32_t t_first = (uint32_t)(addr / NAND_BLOCK_SIZE) / NAND_TARGET_BLOCKS;
+    const uint32_t t_last  = (uint32_t)((addr + ((uint64_t)n * NAND_PAGE_DATA_SIZE) - 1u) / NAND_BLOCK_SIZE)
+                             / NAND_TARGET_BLOCKS;
+    for (uint32_t t = t_first; t <= t_last; t++) {
+        if ((t >= BSP_NAND_NUM_TARGETS) || !target_ok(t)) return 0;
+        if (reads) {                                        /* before any read is in flight (sync_rx_verified) */
+            nand_select(t);
+            if (sync_rx_verified() != 0) return 0;
+        }
+    }
+    return 1;
+}
+
+/* Programs page k of a pipelined program whose data is already in the data FIFO: whatever the NAND does, the burst
+ * empties the FIFO. If the command cannot be sent, the page stays there and g_wr_fifo_dirty is set. */
+static void nvddr_wr_drain(uint64_t addr, uint32_t k, uint64_t fed_at) {
+    nand_address_t a;
+    uint32_t block, page, tb;
+    page_of(addr, k, &block, &page);
+    (void)nand_target(block, &tb);
+    (void)calc_addr(tb, page, 0, &a);
+    while ((cyc() - fed_at) < ECC_WR_SETTLE_CYCLES) { }
+    if (nvddr_wr_command(&a, 1) != 0) { g_wr_fifo_dirty = 1; return; }
+    if (wait_cmd_bounded() != 0) phy_abort();
+}
+
+/* Pipelined program of n whole pages. Page k: stream A (80h, address, data burst, 10h) empties the data FIFO; then
+ * page k+1, staged earlier, is fed into the FIFO (MM2S) while stream B (WAIT_RB_N) waits for tPROG, and the CPU stages
+ * page k+2. The FIFO thus never holds more than one page, as in the page-by-page path: the encoder (legacy Hamming
+ * FSM) decides to send a word one clock before it presents it, so a FIFO that fills up could lose a word. If tPROG of
+ * page k does not end, page k+1 is already fed and is programmed anyway to empty the FIFO. A page that cannot be
+ * drained would shift every later program by a page (the FIFO is reset only with the fabric): g_wr_fifo_dirty then
+ * refuses all NV-DDR programs. */
+static bsp_nand_status_t nvddr_program_pages(uint64_t addr, const uint8_t *src, uint32_t n) {
+    nand_address_t a;
+    uint32_t block, page, tb, k, t;
+    uint64_t fed_at;
+    int fed, done;
+
+    if (g_wr_fifo_dirty) return BSP_NAND_ERR_WRITE_FAILED;
+
+    /* page 0 staged and fed, page 1 staged while page 0 settles */
+    nvddr_wr_stage(0u, (const uint16_t *)(const void *)src);
+    if (pc_mm2s(MM2STREAM_DATA_BASE, WR_SLOT_ADDR(0u), WR_SLOT_BYTES) != 0) {
+        g_wr_fifo_dirty = 1;                                /* part of page 0 may be in the FIFO */
+        return BSP_NAND_ERR_WRITE_FAILED;
+    }
+    fed_at = cyc();
+    nvddr_wr_stage(1u, (const uint16_t *)(const void *)(src + NAND_PAGE_DATA_SIZE));
+
+    for (k = 0u; k < n; k++) {
+        const uint32_t slot = k & 1u;
+        page_of(addr, k, &block, &page);
+        (void)nand_target(block, &tb);                      /* in use: pipeline_ok() */
+        (void)calc_addr(tb, page, 0, &a);
+        while ((cyc() - fed_at) < ECC_WR_SETTLE_CYCLES) { } /* page k complete in the data FIFO */
+
+        /* stream A: complete once the burst has emptied the FIFO and 10h has started tPROG */
+        if ((nvddr_wr_command(&a, 0) != 0) || (wait_cmd_bounded() != 0)) {
+            phy_abort();
+            g_wr_fifo_dirty = 1;                            /* page k may still be in the FIFO */
+            return BSP_NAND_ERR_WRITE_FAILED;
+        }
+
+        /* page k+1 into the empty FIFO, stream B (tPROG), page k+2 staged meanwhile */
+        fed = 1;
+        if ((k + 1u) < n) {
+            pc_mm2s_start(MM2STREAM_DATA_BASE, WR_SLOT_ADDR(slot ^ 1u), WR_SLOT_BYTES);
+            fed = 0;
+        }
+        cmd_reset();
+        cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_RB_N, 0x00));
+        done = 0;
+        if (cmd_flush() == 0) {
+            if ((k + 2u) < n) {
+                nvddr_wr_stage(slot, (const uint16_t *)(const void *)
+                               (src + ((uint64_t)(k + 2u) * NAND_PAGE_DATA_SIZE)));
+            }
+            /* tPROG of page k; the settle of page k+1 runs from the end of its MM2S */
+            for (t = 0u; t < 4000000u; t++) {
+                if (fed == 0) {
+                    const uint32_t s = reg_rd32(MM2STREAM_DATA_BASE + MM2S_STS);
+                    if (s & PC_STATUS_ERROR)     { fed = -1; }
+                    else if (s & PC_STATUS_DONE) { fed = 1; fed_at = cyc(); }
+                }
+                if (reg_rd32(NAND_CMD_PENDING) == 0u) { done = 1; break; }
+            }
+        }
+        if (fed == 0) {
+            if (pc_wait_done_mm2s(MM2STREAM_DATA_BASE, 10000000u) == 0) { fed = 1; fed_at = cyc(); }
+            else                                                        { fed = -1; }
+        }
+        if (fed < 0) {                                      /* part of page k+1 may be in the FIFO */
+            if (!done) phy_abort();
+            g_wr_fifo_dirty = 1;
+            return BSP_NAND_ERR_WRITE_FAILED;
+        }
+        if (!done) {                                        /* tPROG of page k did not end */
+            phy_abort();
+            if ((k + 1u) < n) nvddr_wr_drain(addr, k + 1u, fed_at);
+            return BSP_NAND_ERR_WRITE_FAILED;
+        }
+    }
+    return BSP_NAND_OK;
+}
+
+/* Pipelined read of n whole pages into dst: page k+1 is read into the other slot while page k is unpacked into dst.
+ * An erased-looking page is confirmed on its raw page (ecc_page_raw_erased) once the read in flight has finished,
+ * with its own target selected. */
+static bsp_nand_status_t nvddr_read_pages(uint64_t addr, uint8_t *dst, uint32_t n) {
+    nand_address_t a;
+    uint32_t block, page, tb, k;
+    uint32_t slot = 0u;
+    uint32_t nxt_tb, nxt_page, nxt_t;
+    int pending;
+
+    page_of(addr, 0u, &block, &page);
+    (void)nand_target(block, &tb);                          /* in use: pipeline_ok() */
+    (void)calc_addr(tb, page, 0, &a);
+    nvddr_rd_flush(0u);
+    nvddr_rd_flush(1u);
+    if (nvddr_rd_issue(0u, &a) != 0) return BSP_NAND_ERR_READ_FAILED;
+    pending  = 1;
+    nxt_tb   = tb;
+    nxt_page = page;
+    nxt_t    = block / NAND_TARGET_BLOCKS;
+
+    for (k = 0u; k < n; k++) {
+        uint16_t *w = (uint16_t *)(void *)(dst + ((uint64_t)k * NAND_PAGE_DATA_SIZE));
+        const uint32_t my_tb = nxt_tb, my_page = nxt_page, my_t = nxt_t;
+
+        if (pending && (nvddr_rd_wait() != 0)) return BSP_NAND_ERR_READ_FAILED;   /* page k in the slot */
+        pending = 0;
+        if ((k + 1u) < n) {
+            page_of(addr, k + 1u, &block, &page);
+            (void)nand_target(block, &tb);
+            (void)calc_addr(tb, page, 0, &a);
+            if (nvddr_rd_issue(slot ^ 1u, &a) != 0) return BSP_NAND_ERR_READ_FAILED;
+            pending  = 1;
+            nxt_tb   = tb;
+            nxt_page = page;
+            nxt_t    = block / NAND_TARGET_BLOCKS;
+        }
+
+        nvddr_rd_unpack(slot, w);
+        if (ecc_page_looks_erased(w)) {
+            if (pending) {                                  /* no read in flight during the raw read */
+                if (nvddr_rd_wait() != 0) return BSP_NAND_ERR_READ_FAILED;
+                pending = 0;
+            }
+            if (g_ce != my_t) nand_select(my_t);
+            if (ecc_page_raw_erased(my_tb, my_page)) page_fill_ff(w);
+        }
+        nvddr_rd_flush(slot);                               /* free for page k+2 */
+        slot ^= 1u;
+    }
+    return BSP_NAND_OK;
+}
+#endif /* BSP_NAND_PIPELINE */
+
 /* ---- Param validation ---- */
 static bsp_nand_status_t validate(uint64_t addr, uint64_t length) {
     if (length == 0u)                      return BSP_NAND_ERR_OUT_OF_RANGE;
@@ -1666,7 +1926,7 @@ bsp_nand_status_t BSP_nand_read(void *dst, uint64_t addr, uint64_t length) {
     rc = ensure_initialized();
     if (rc != BSP_NAND_OK) return rc;
 
-    static uint8_t page_buf[NAND_PAGE_DATA_SIZE];
+    static uint8_t page_buf[NAND_PAGE_DATA_SIZE] __attribute__((aligned(8)));
     uint8_t *out = (uint8_t *)dst;
     uint64_t cur = addr, remaining = length;
 
@@ -1676,6 +1936,17 @@ bsp_nand_status_t BSP_nand_read(void *dst, uint64_t addr, uint64_t length) {
         uint32_t off   = (uint32_t)(cur % NAND_PAGE_DATA_SIZE);
 
         if (off == 0u && remaining >= NAND_PAGE_DATA_SIZE) {      /* whole page: straight into the caller's buffer */
+#ifdef BSP_NAND_PIPELINE
+            const uint32_t n = (uint32_t)(remaining / NAND_PAGE_DATA_SIZE);
+            if (pipeline_ok(cur, n, out, 1)) {                    /* all whole pages at once */
+                rc = nvddr_read_pages(cur, out, n);
+                if (rc != BSP_NAND_OK) return rc;
+                out += (uint64_t)n * NAND_PAGE_DATA_SIZE;
+                cur += (uint64_t)n * NAND_PAGE_DATA_SIZE;
+                remaining -= (uint64_t)n * NAND_PAGE_DATA_SIZE;
+                continue;
+            }
+#endif
             rc = nand_read_page(block, page, out);
             if (rc != BSP_NAND_OK) return rc;
             out += NAND_PAGE_DATA_SIZE; cur += NAND_PAGE_DATA_SIZE; remaining -= NAND_PAGE_DATA_SIZE;
@@ -1719,11 +1990,22 @@ bsp_nand_status_t BSP_nand_program(const void *src, uint64_t addr, uint64_t leng
     rc = ensure_initialized();
     if (rc != BSP_NAND_OK) return rc;
 
-    static uint8_t pad_buf[NAND_PAGE_DATA_SIZE];
+    static uint8_t pad_buf[NAND_PAGE_DATA_SIZE] __attribute__((aligned(8)));
     const uint8_t *in = (const uint8_t *)src;
     uint64_t cur = addr, remaining = length;
 
     while (remaining > 0) {
+#ifdef BSP_NAND_PIPELINE
+        const uint32_t n = (uint32_t)(remaining / NAND_PAGE_DATA_SIZE);
+        if (pipeline_ok(cur, n, in, 0)) {                         /* all whole pages at once */
+            rc = nvddr_program_pages(cur, in, n);
+            if (rc != BSP_NAND_OK) return rc;
+            in += (uint64_t)n * NAND_PAGE_DATA_SIZE;
+            cur += (uint64_t)n * NAND_PAGE_DATA_SIZE;
+            remaining -= (uint64_t)n * NAND_PAGE_DATA_SIZE;
+            continue;
+        }
+#endif
         uint32_t block = (uint32_t)(cur / NAND_BLOCK_SIZE);
         uint32_t page  = (uint32_t)((cur % NAND_BLOCK_SIZE) / NAND_PAGE_DATA_SIZE);
         uint32_t chunk = NAND_PAGE_DATA_SIZE;
