@@ -18,7 +18,11 @@
  *                          /// All four chip enables: 32 GB
  *                          /// (BSP_NAND_NUM_TARGETS), CE2..CE4 used once
  *                          /// they pass the init check, else
- *                          /// BSP_NAND_ERR_NO_TARGET
+ *                          /// BSP_NAND_ERR_NO_TARGET.
+ *                          /// g_bch_corrected replaced by
+ *                          /// BSP_nand_get_ecc_status() (corrected bits,
+ *                          /// uncorrectable sectors), shaped like
+ *                          /// BSP_ddr_get_ecc_status()
  * @version     1.3.0
  *
  * @copyright   RFIM Space 2026
@@ -76,14 +80,15 @@ typedef enum {
 } bsp_nand_status_t;
 
 /* --------------------------------------------------------------------------
- * @brief Total BCH-8 bits corrected by BSP_nand_read() since power-up.
- *
- * Read-only for callers. Sampling it around a read shows whether that read
- * needed correction (BSP_Memory_Scrubbing). Only the SDR path of a v9+ PHY
- * corrects with BCH-8 and moves it; on the NV-DDR path it stays put.
+ * @brief NAND ECC status information (BSP_nand_get_ecc_status).
  * --------------------------------------------------------------------------
 */
-extern uint32_t g_bch_corrected;
+typedef struct {
+    uint32_t corrected_error_count;     /**< Bits corrected by BSP_nand_read()
+                                             since power-up */
+    uint32_t uncorrected_error_count;   /**< 512-byte sectors found
+                                             uncorrectable since power-up */
+} bsp_nand_ecc_status_t;
 
 /* --------------------------------------------------------------------------
  * @brief Initializes the NAND Flash controller and device.
@@ -128,7 +133,7 @@ BSP_nand_init(void);
  * Any byte range, page by page; an erased page reads as 0xFF. In SDR mode
  * on a v9+ PHY every page is BCH-8 corrected and an uncorrectable page
  * fails the read; corrected bit counts are not returned (see
- * g_bch_corrected). In NV-DDR mode the Hamming decoder corrects one bit per
+ * BSP_nand_get_ecc_status). In NV-DDR mode the Hamming decoder corrects one bit per
  * bit lane and 512-word block and reports nothing.
  *
  * @param dst Destination buffer where the data will be copied.
@@ -223,6 +228,25 @@ BSP_nand_program(const void* src, uint64_t addr, uint64_t length);
 */
 bsp_nand_status_t
 BSP_nand_erase(uint64_t address, uint64_t length);
+
+/* --------------------------------------------------------------------------
+ * @brief Returns the ECC statistics of BSP_nand_read() since power-up.
+ *
+ * Counts the bits the ECC corrected and the 512-byte sectors it could not
+ * correct (the read of such a page fails with BSP_NAND_ERR_READ_FAILED).
+ * Sampling it around a read shows whether that read needed correction
+ * (BSP_Memory_Scrubbing). Only the SDR path of a v9+ PHY (BCH-8) reports;
+ * on the NV-DDR path the Hamming decoder corrects silently and both counts
+ * stay put.
+ *
+ * @param p_status Pointer receiving the ECC status information.
+ *
+ * @return BSP_NAND_OK on success,
+ * BSP_NAND_ERR_INTERNAL if p_status is NULL.
+ * --------------------------------------------------------------------------
+*/
+bsp_nand_status_t
+BSP_nand_get_ecc_status(bsp_nand_ecc_status_t* p_status);
 
 #ifdef __cplusplus
 }

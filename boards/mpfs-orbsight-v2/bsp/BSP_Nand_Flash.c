@@ -70,7 +70,9 @@
  *                          /// Fix: ecc_read_page / raw_read_page set
  *                          /// nof_bytes after sync_rx_verified(), whose
  *                          /// READ ID overwrote it (page reads after a PHY
- *                          /// abort failed)
+ *                          /// abort failed).
+ *                          /// BSP_nand_get_ecc_status() replaces the
+ *                          /// exported g_bch_corrected (now static)
  * @version     1.3.0
  *
  * @copyright   RFIM Space 2025-2026
@@ -845,8 +847,8 @@ static int sdr_program_page_dma(uint32_t block, uint32_t page, uint64_t src_ddr)
  * (sector 0 first) and a pad word = 8404 bytes. Writing: the encoder appends marker, parity and pad to the 8192 data
  * bytes. Reading: the checker passes data, marker and pad and replaces each stored parity block by the remainder
  * (stored XOR recomputed); all-zero remainder = clean sector, otherwise bch8_correct() fixes it. */
-uint32_t g_bch_corrected = 0u;                                              /* totals since init (BSP_Nand_Flash.h) */
-static uint32_t g_bch_uncorrectable = 0u, g_bch_sectors_fixed = 0u;
+/* totals since power-up, reported by BSP_nand_get_ecc_status() */
+static uint32_t g_bch_corrected = 0u, g_bch_uncorrectable = 0u, g_bch_sectors_fixed = 0u;
 
 static int sdr_program_v9(uint32_t block, uint32_t page, uint64_t src) {
     nand_address_t a;
@@ -2036,5 +2038,14 @@ bsp_nand_status_t BSP_nand_erase(uint64_t address, uint64_t length) {
         if (rc == BSP_NAND_ERR_NO_TARGET) return rc;
         if (rc != BSP_NAND_OK) return BSP_NAND_ERR_ERASE_FAILED;
     }
+    return BSP_NAND_OK;
+}
+
+/* ECC statistics since power-up: only the BCH-8 page check (SDR path, v9+ PHY) counts; the NV-DDR Hamming decoder
+ * corrects silently. */
+bsp_nand_status_t BSP_nand_get_ecc_status(bsp_nand_ecc_status_t *p_status) {
+    if (p_status == NULL) return BSP_NAND_ERR_INTERNAL;
+    p_status->corrected_error_count   = g_bch_corrected;
+    p_status->uncorrected_error_count = g_bch_uncorrectable;
     return BSP_NAND_OK;
 }
