@@ -115,15 +115,21 @@ endif
 
 ################################################################################################
 #
-# Shared Bootloader 0 BSP modules (copies of the application BSP files;
-# see boards/mpfs-orbsight-v2/bsp/). Used by the Boot Parameters driven
+# Shared Bootloader 0 BSP modules (byte-identical to the application BSP
+# files; see boards/mpfs-orbsight-v2/bsp/). Used by the Boot Parameters driven
 # boot (services/boot/hss_boot_params.c) and the staged Auto Update check
 # (services/reboot/staged_update.c). BSP_Boot_Loader0.c additionally needs
 # the MSS MMC driver (CONFIG_SERVICE_MMC) when its eMMC verify path is
 # referenced; unreferenced functions are dropped by --gc-sections.
 #
+# BSP_HSS_BUILD selects the HSS view of the shared files (BSP_Config.h,
+# BSP_Flash.h): HSS menuconfig settings and include paths, application-only
+# settings hidden.
+#
 
 ifdef CONFIG_BOOT_PARAMS
+CORE_CFLAGS += -DBSP_HSS_BUILD
+
 INCLUDES += \
 	-I$(BOARD_DIR)/bsp \
 

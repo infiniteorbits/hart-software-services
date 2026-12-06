@@ -13,11 +13,15 @@
 #ifndef BSP_FLASH_H_
 #define BSP_FLASH_H_
 
-/* HSS port: the generic S25FL driver lives at baremetal/drivers/
- * infineon_s25fl in the HSS tree (same driver as the application's
- * drivers/off_chip/infineon_S25FL); this include is the only line that
- * differs from the application copy of this file. */
+/* The generic S25FL driver is the same in both trees, at different paths:
+ * drivers/off_chip/infineon_s25fl in the application, baremetal/drivers/
+ * infineon_s25fl in the HSS. The HSS build defines BSP_HSS_BUILD (see
+ * BSP_Config.h). */
+#ifdef BSP_HSS_BUILD
 #include "infineon_s25fl.h"
+#else
+#include <drivers/off_chip/infineon_s25fl/infineon_s25fl.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
