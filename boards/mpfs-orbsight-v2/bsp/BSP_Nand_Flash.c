@@ -73,6 +73,10 @@
  *                          /// abort failed).
  *                          /// BSP_nand_get_ecc_status() replaces the
  *                          /// exported g_bch_corrected (now static)
+ *                          /// Fix: NV-DDR block erase waits for tBERS
+ *                          /// with wait_cmd_bounded() and fails with
+ *                          /// BSP_NAND_ERR_ERASE_FAILED on time-out (the
+ *                          /// unbounded wait_cmd() hung BOOT_log_clear)
  * @version     1.3.0
  *
  * @copyright   RFIM Space 2025-2026
@@ -520,7 +524,6 @@ static void pc_s2mm_arm(uint64_t base, uint64_t dst, uint32_t len) {
 }
 
 /* ---- NAND PHY ---- */
-static void wait_cmd(void)        { while (reg_rd32(NAND_CMD_PENDING)) {} }
 static void set_clock_async(void) { reg_wr32(NAND_CLK_MODE, 0x1); }
 static void set_clock_sync (void) { reg_wr32(NAND_CLK_MODE, 0x0); }
 
@@ -1723,7 +1726,9 @@ static bsp_nand_status_t nand_erase_block(uint32_t block) {
     cmd_push(OP_BYTE_PACK(ONFI_OP_SYNC_CMD,     0xD0));
     cmd_push(OP_BYTE_PACK(ONFI_OP_WAIT_RB_N,    0x00));
     if (cmd_flush() != 0) return BSP_NAND_ERR_ERASE_FAILED;
-    wait_cmd();
+    /* tBERS: bounded like sdr_erase() and ecc_write_page() (was an unbounded wait: a WAIT_RB_N that never ended,
+     * e.g. on the forced NV-DDR path, hung the caller - BOOT_log_clear in the Bootloader unit test) */
+    if (wait_cmd_bounded() != 0) { phy_abort(); return BSP_NAND_ERR_ERASE_FAILED; }
     return BSP_NAND_OK;
 }
 
