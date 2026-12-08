@@ -791,17 +791,6 @@
 #ifndef BSP_HSS_BUILD   /* Application only ------------------------------ */
 
 /**
- * @brief Records the step-by-step timing of every NAND page read and page
- * program (BSP_Nand_Flash.c) for the speed breakdown of the NAND unit test.
- *
- * Diagnostics only: a few cycle-counter reads per page. Undefine it in
- * flight builds; the unit test then prints no breakdown.
- *
- * @note TWEAKABLE macro
- */
-#define BSP_NAND_PROFILE
-
-/**
  * @brief Pipelines multi-page NAND reads and programs on the NV-DDR path
  * (BSP_Nand_Flash.c): the CPU and DMA work of one page overlaps the NAND's
  * busy time of another (tR / tPROG). Used for 2+ whole pages from an 8-byte
