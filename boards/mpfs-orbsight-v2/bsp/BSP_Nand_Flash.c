@@ -10,73 +10,18 @@
  * @date        July 2026 - October 2026
  *
  * @version     1.4.0       /// Stub replaced by the NAD-Flash bsp_nand.c
- *                          /// driver (branch nand-sdr-read-os2 @ 9ee2519).
- *                          /// Changes from that source: BSP_nand_read /
- *                          /// _write / _erase take no device id and 64-bit
- *                          /// byte addresses; the Bootloader log
- *                          /// (BOOT_log_*) was dropped, BSP_Boot_Loader0
- *                          /// owns it; prototypes already in
- *                          /// BSP_Nand_Flash.h are not repeated here
- *                          /// (-Wredundant-decls); added BSP_nand_program
- *                          /// (program without erase), BSP_nand_write is
- *                          /// erase + BSP_nand_program; in SDR fallback
- *                          /// mode the API no longer re-runs
- *                          /// BSP_nand_init() on every call.
- *                          /// NV-DDR: the block API uses the hardware-ECC
- *                          /// page format of ecc_write_page / ecc_read_page
- *                          /// (the baseline page ops did not match the os2
- *                          /// encoder/decoder), staged in cached buffers,
- *                          /// a 100 us encoder settle instead of the ~93 ms
- *                          /// delay loop, erased pages read as 0xFF;
- *                          /// device size = chip enable CE1 (8 GB).
- *                          /// BSP_nand_init: NV-DDR used only if a
- *                          /// synchronous READ ID works, else the part is
- *                          /// reset to SDR and the SDR path used
- *                          /// (g_fallback_reason); parameter-page buffer
- *                          /// overflow fixed (264 words read into w[256]);
- *                          /// bounded wait in do_init.
- *                          /// Single-file driver: BSP_Nand_Flash_Config.h
- *                          /// (address map, DMA buffers), _Onfi.h (command
- *                          /// stream) and _Bch8.c/.h (BCH-8 decoder) merged
- *                          /// in. Only the block-device API is exported;
- *                          /// the bring-up / diagnostic API (raw and
- *                          /// page-level access, PHY queries, probe
- *                          /// helpers, multi-page and 2-LUN BCH programs,
- *                          /// the BCH-8 software encoder) is gone, with
- *                          /// the code the block-device API does not reach.
- *                          /// All four chip enables (32 GB): the page ops
- *                          /// select the target of the block (reg
- *                          /// 0x0C[13:12]), init sets up and checks every
- *                          /// target in both interfaces, CE2..CE4 only
- *                          /// with an R/B# of their own (per-CE R/B# PHY
- *                          /// change).
- *                          /// BSP_NAND_FORCE_SYNC (BSP_Config.h): no SDR
- *                          /// fallback, the NV-DDR path is always used.
- *                          /// BSP_NAND_PROFILE (BSP_Config.h): step-by-step
- *                          /// timing of the last page read / program on
- *                          /// every path, read by the NAND unit test via
- *                          /// bsp_nand_dbg_profile() (not in the header;
- *                          /// replaces the g_sdr_rd_t, g_sdr_wr_t, g_wr_t
- *                          /// and g_ecc_rd_t debugger arrays).
- *                          /// Page ops work on the caller's buffer when it
- *                          /// is 8-byte aligned (no byte-wise memcpy, ~130
- *                          /// us per page each way); erased-page fill in
- *                          /// 64-bit stores.
- *                          /// BSP_NAND_PIPELINE (BSP_Config.h): multi-page
- *                          /// NV-DDR reads and programs overlap the CPU /
- *                          /// DMA work of one page with tR / tPROG of
- *                          /// another (nvddr_read_pages,
- *                          /// nvddr_program_pages; two DMA slots each).
- *                          /// Fix: ecc_read_page / raw_read_page set
- *                          /// nof_bytes after sync_rx_verified(), whose
- *                          /// READ ID overwrote it (page reads after a PHY
- *                          /// abort failed).
- *                          /// BSP_nand_get_ecc_status() replaces the
- *                          /// exported g_bch_corrected (now static)
- *                          /// Fix: NV-DDR block erase waits for tBERS
- *                          /// with wait_cmd_bounded() and fails with
- *                          /// BSP_NAND_ERR_ERASE_FAILED on time-out (the
- *                          /// unbounded wait_cmd() hung BOOT_log_clear)
+ *                          /// driver (nand-sdr-read-os2 @ 9ee2519), merged
+ *                          /// into one file; only the block-device API is
+ *                          /// exported (no device id, 64-bit addresses).
+ *                          /// Added BSP_nand_program (no erase) and
+ *                          /// BSP_nand_get_ecc_status(); BSP_nand_write is
+ *                          /// erase + program. All four CEs (32 GB).
+ *                          /// Init uses NV-DDR (hardware ECC) if a sync
+ *                          /// READ ID works, else falls back to SDR.
+ *                          /// BSP_Config.h options: BSP_NAND_FORCE_SYNC,
+ *                          /// BSP_NAND_PROFILE, BSP_NAND_PIPELINE.
+ *                          /// Fixes: param-page overflow, page reads after
+ *                          /// a PHY abort, unbounded erase wait.
  * @version     1.3.0
  *
  * @copyright   RFIM Space 2025-2026
