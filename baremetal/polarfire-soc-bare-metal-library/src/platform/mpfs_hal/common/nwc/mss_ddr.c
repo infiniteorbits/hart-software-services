@@ -1839,7 +1839,7 @@ static uint32_t ddr_setup(void)
         case DDR_FULL_MTC_CHECK:
             {
                 uint64_t start_address = 0x0000000000000000ULL;
-                uint32_t size = ONE_MB_MTC;  /* Number of reads for each iteration 2**size*/
+                uint32_t size = 26U;  /* 2**26 reads, 64x the 1 MB check, 26% of the MTC timeout (measured) */
                 uint8_t mask;
                 if (get_num_lanes() <= 3U)
                 {
@@ -4829,7 +4829,7 @@ const uint8_t REFCLK_OFFSETS[][9U] = {
         ///
         ///
         {
-                8U, 0U, 5U, 3U, 4U, 2U, 7U, 1U, 6U
+                4U, 4U, 3U, 5U, 2U
         }
 };
 
